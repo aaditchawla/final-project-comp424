@@ -7,7 +7,7 @@ from constants import OBSTACLE, MAX_PLIES
 import time
 
 TIME_BUDGET = 1.4          # leaving some margin here for 2s limit
-DEPTH = 2
+MAX_DEPTH = 30
 WIN_SCORE = 1_000_000
 
 LINE_W_BY_MISSING = {1: 80, 2: 12, 3: 2}
@@ -93,42 +93,62 @@ class StudentAgent(Agent):
                     break
         return best
 
+    # iterative deepening until time runs out
+    def find_best_move(self, board, reserves, start):
+        me = self.me
+        self.deadline = start + TIME_BUDGET
+        self.nodes = 0
+        moves = get_valid_moves(board, reserves, me)
+
+        best_move = moves[0]
+        best_val = None
+        depth_done = 0
+        for depth in range(1, MAX_DEPTH + 1):
+            try:
+                val, mv = self.search_at_depth(board, reserves, moves, depth)
+            except TimeUp:
+                break
+            best_move, best_val, depth_done = mv, val, depth
+
+            # search previous best move first at next depth
+            moves.remove(mv)
+            moves.insert(0, mv)
+            if abs(val) >= WIN_SCORE - 100:
+                break
+            if time.perf_counter() > self.deadline:
+                break
+        self.stats = {"depth": depth_done, "nodes": self.nodes, "value": best_val,
+                      "fallback": depth_done == 0,
+                      "elapsed": time.perf_counter() - start}
+        return best_move
+
+    # search root moves at a given depth
+    def search_at_depth(self, board, reserves, moves, depth):
+        me = self.me
+        alpha, beta = -2 * WIN_SCORE, 2 * WIN_SCORE
+        best_val, best_move = None, moves[0]
+        for m in moves:
+            b, r = copy_state(board, reserves)
+            execute_move(b, r, me, m)
+            val = self.alphabeta(b, r, depth - 1, alpha, beta, 3 - me, 1)
+            if best_val is None or val > best_val:
+                best_val, best_move = val, m
+            if best_val > alpha:
+                alpha = best_val
+        return best_val, best_move
+
     def step(self, board, reserves, player, opponent):
         start = time.perf_counter()
-        self.deadline = start + TIME_BUDGET
         self.root_ply = 2 * self.calls + player - 1
         self.calls += 1
         self.me = player
-        self.nodes = 0
 
         # exclude lines containing the obstacle
         if self.live_lines is None:
             self.live_lines = [line for line in LINES[constants.WIN_LENGTH]
                                if all(board[r, c, 0] != OBSTACLE for (r, c) in line)]
 
-        moves = get_valid_moves(board, reserves, player)
-        best_move, best_val = moves[0], None
-        complete = True
-        alpha, beta = -2 * WIN_SCORE, 2 * WIN_SCORE
-        try:
-            for m in moves:
-                if time.perf_counter() > self.deadline:
-                    raise TimeUp
-                b, r = copy_state(board, reserves)
-                execute_move(b, r, player, m)
-                val = self.alphabeta(b, r, DEPTH - 1, alpha, beta, 3 - player, 1)
-                if best_val is None or val > best_val:
-                    best_val, best_move = val, m
-                if best_val > alpha:
-                    alpha = best_val
-        except TimeUp:
-            # keep best move searched so far
-            complete = False
-
-        self.stats = {"depth": DEPTH if complete else 0, "nodes": self.nodes,
-                      "value": best_val, "complete": complete,
-                      "fallback": best_val is None,
-                      "elapsed": time.perf_counter() - start}
-        if check_move_validity(board, reserves, player, best_move):
-            return best_move
-        return moves[0]
+        best = self.find_best_move(board, reserves, start)
+        if check_move_validity(board, reserves, player, best):
+            return best
+        return get_valid_moves(board, reserves, player)[0]
