@@ -6,13 +6,20 @@ from constants import BOARD_SIZE, SMALL, MEDIUM, LARGE, PLAYER_1, PLAYER_2, OBST
 import time
 
 
-TIME_BUDGET = 1.4          # leaving some margin here for 2s limit
-NODE_CHECK = 512           # check time every 512 nodes
+TIME_BUDGET = 1.4  # leaving some margin here for 2s limit
+NODE_CHECK = 512  # checking time every 512 nodes
 MAX_DEPTH = 30
+MAX_EXTENSIONS = 2  # maximum extra plies for threats
 WIN_SCORE = 1_000_000
 
 
 LINE_W_BY_MISSING = {1: 80, 2: 12, 3: 2}
+MIXED_DIV = 6  # mixed lines count less
+LARGE_ON_BOARD = 6
+POS_W = 1
+RESERVE_W = (1, 2, 4)
+THREAT_W = 40
+DOUBLE_THREAT_W = 400
 
 
 ORDER_WIN = 1000
@@ -54,7 +61,7 @@ class StudentAgent(Agent):
             BITS = build_bits_table()
         self.stats = {}
 
-    # precompute lines that do not contain the obstacle
+    # precomputing line masks and position scores here
     def setup_tables(self, obstacle_mask):
         win_len = constants.WIN_LENGTH
         lines = []
@@ -69,6 +76,14 @@ class StudentAgent(Agent):
         self.line_w = [0] * (win_len + 1)
         for k in range(1, win_len):
             self.line_w[k] = LINE_W_BY_MISSING.get(win_len - k, 0)
+        cell_w = [len(self.lines_through[i]) for i in range(NUM_CELLS)]
+        table = [0] * (1 << NUM_CELLS)
+        for mask in range(1 << NUM_CELLS):
+            total = 0
+            for i in BITS[mask]:
+                total += cell_w[i]
+            table[mask] = total
+        self.pos_table = table
         self.obstacle = obstacle_mask
         self.ready = True
 
@@ -88,7 +103,7 @@ class StudentAgent(Agent):
         res = [[0, 0, 0], [int(x) for x in reserves[1]], [int(x) for x in reserves[2]]]
         return bb, res, obstacle
 
-    # src = -1 means the piece comes from reserve
+    # src = -1 means that the piece comes from reserve
     def to_helper_move(self, m):
         src, dest, size = m
         if src < 0:
@@ -98,7 +113,7 @@ class StudentAgent(Agent):
         dest_cell = (dest // BOARD_SIZE, dest % BOARD_SIZE)
         return Move(src_cell, dest_cell, size)
 
-    # find visible pieces for both players
+    # finding visible pieces for both players
     def get_tops(self, player):
         bb = self.bb
         a, b = bb[player], bb[3 - player]
@@ -124,7 +139,7 @@ class StudentAgent(Agent):
         free = FULL & ~self.obstacle
         return (free & ~anything, free & ~med_or_large, free & ~large)
 
-    # generate reserve and board moves
+    # generating reserve and board moves
     def get_moves(self, player):
         res = self.res[player]
         dests = self.get_dest_masks()
@@ -142,21 +157,7 @@ class StudentAgent(Agent):
                         moves.append((src, d, s))
         return moves
 
-    # check if a legal move exists without generating all moves
-    def has_move(self, player):
-        res = self.res[player]
-        dests = self.get_dest_masks()
-        for s in (SMALL, MEDIUM, LARGE):
-            if res[s] > 0 and dests[s]:
-                return True
-        if constants.ALLOW_MOVES:
-            tops = self.get_own_tops(player)
-            for s in (SMALL, MEDIUM, LARGE):
-                if tops[s] and dests[s]:
-                    return True
-        return False
-
-    # update the board without copying it
+    # updating the board without copying it
     def do_move(self, player, m):
         src, dest, s = m
         if src < 0:
@@ -165,7 +166,7 @@ class StudentAgent(Agent):
             self.bb[player][s] &= ~(1 << src)
         self.bb[player][s] |= 1 << dest
 
-    # restore the board after searching a move
+    # restoring the board after searching a move
     def undo_move(self, player, m):
         src, dest, s = m
         self.bb[player][s] &= ~(1 << dest)
@@ -190,8 +191,65 @@ class StudentAgent(Agent):
                 return mover
         return 0
 
-    # score lines based on how close they are to completion
-    def evaluate(self, my_top, opp_top):
+    # check if a threat can win in one move
+    def can_win_now(self, player, cells):
+        if not cells:
+            return False
+        for m in self.get_moves(player):
+            if (1 << m[1]) & cells:
+                self.do_move(player, m)
+                w = self.winner_after(player, m)
+                self.undo_move(player, m)
+                if w == player:
+                    return True
+        return False
+
+    # finding reachable cells that complete a line
+    def threat_cells(self, player, my_top):
+        a, b = self.bb[player], self.bb[3 - player]
+        large = a[2] | b[2]
+        med_or_large = large | a[1] | b[1]
+        own_tops = self.get_own_tops(player)
+        medium_on_our_small = own_tops[1] & a[0]
+        large_on_our_medium = a[2] & a[1]
+        large_on_our_small = a[2] & a[0] & ~b[1]
+        backed = (0, medium_on_our_small, large_on_our_medium | large_on_our_small)
+        res = self.res[player]
+        if res[2] > 0:
+            best_reserve = 2
+        elif res[1] > 0:
+            best_reserve = 1
+        elif res[0] > 0:
+            best_reserve = 0
+        else:
+            best_reserve = -1
+        cells = 0
+        for ln in self.lines:
+            miss = ln & ~my_top
+            if miss.bit_count() != 1:
+                continue
+            if miss & large:
+                top = 2
+            elif miss & med_or_large:
+                top = 1
+            elif miss & (a[0] | b[0]):
+                top = 0
+            else:
+                top = -1
+            if best_reserve > top:
+                cells |= miss
+                continue
+            if not constants.ALLOW_MOVES:
+                continue
+            for s in range(top + 1, 3):
+                if own_tops[s] & (~ln | backed[s]):
+                    cells |= miss
+                    break
+        return cells
+
+    # score lines, pieces, positions, reserves and threats
+    def evaluate(self, my_top, opp_top, my_cells, opp_cells):
+        me = self.me
         line_w = self.line_w
         score = 0
         for ln in self.lines:
@@ -201,6 +259,25 @@ class StudentAgent(Agent):
                 score += line_w[a]
             elif a == 0:
                 score -= line_w[b]
+            else:
+                d = line_w[a] - line_w[b]
+                score += d // MIXED_DIV if d >= 0 else -((-d) // MIXED_DIV)
+        bb = self.bb
+        score += LARGE_ON_BOARD * (bb[me][2].bit_count() - bb[3 - me][2].bit_count())
+        score += POS_W * (self.pos_table[my_top] - self.pos_table[opp_top])
+        rm, ro = self.res[me], self.res[3 - me]
+        for s in (SMALL, MEDIUM, LARGE):
+            score += RESERVE_W[s] * (rm[s] - ro[s])
+        n_mine = my_cells.bit_count()
+        if n_mine == 1:
+            score += THREAT_W
+        elif n_mine >= 2:
+            score += DOUBLE_THREAT_W
+        n_opp = opp_cells.bit_count()
+        if n_opp == 1:
+            score -= THREAT_W
+        elif n_opp >= 2:
+            score -= DOUBLE_THREAT_W
         return score
 
     # prioritize potential wins, blocks and covers
@@ -232,7 +309,7 @@ class StudentAgent(Agent):
         return [m for _, m in scored]
 
     # minimax with alpha-beta pruning
-    def alphabeta(self, depth, alpha, beta, to_move, ply):
+    def alphabeta(self, depth, alpha, beta, to_move, ply, ext):
         self.nodes += 1
         if self.nodes % NODE_CHECK == 0 and time.perf_counter() > self.deadline:
             raise TimeUp
@@ -241,13 +318,20 @@ class StudentAgent(Agent):
         other = 3 - to_move
 
         if depth <= 0:
-            if not self.has_move(to_move):
-                if constants.ALLOW_MOVES:
-                    return -(WIN_SCORE - ply) if maximizing else (WIN_SCORE - ply)
-                if not self.has_move(other):
-                    return 0
-            my_top, opp_top = self.get_tops(self.me)
-            return self.evaluate(my_top, opp_top)
+            # draw if neither player can place a piece
+            if not constants.ALLOW_MOVES and not self.get_moves(to_move) and not self.get_moves(other):
+                return 0
+            tm_top, ot_top = self.get_tops(to_move)
+            tm_cells = self.threat_cells(to_move, tm_top)
+            if tm_cells and self.can_win_now(to_move, tm_cells):
+                return (WIN_SCORE - ply - 1) if maximizing else -(WIN_SCORE - ply - 1)
+            ot_cells = self.threat_cells(other, ot_top)
+            if ext > 0 and ot_cells:
+                depth, ext = 1, ext - 1
+            elif maximizing:
+                return self.evaluate(tm_top, ot_top, tm_cells, ot_cells)
+            else:
+                return self.evaluate(ot_top, tm_top, ot_cells, tm_cells)
 
         best_move = None
         if maximizing:
@@ -264,7 +348,7 @@ class StudentAgent(Agent):
                 elif self.root_ply + ply + 1 >= MAX_PLIES:
                     val = 0
                 else:
-                    val = self.alphabeta(depth - 1, alpha, beta, other, ply + 1)
+                    val = self.alphabeta(depth - 1, alpha, beta, other, ply + 1, ext)
             finally:
                 self.undo_move(to_move, m)
 
@@ -286,15 +370,25 @@ class StudentAgent(Agent):
                 return -(WIN_SCORE - ply) if maximizing else (WIN_SCORE - ply)
             if not self.get_moves(other) or self.root_ply + ply + 1 >= MAX_PLIES:
                 return 0
-            return self.alphabeta(depth - 1, alpha, beta, other, ply + 1)
+            return self.alphabeta(depth - 1, alpha, beta, other, ply + 1, ext)
         return best
 
-    # iterative deepening until time runs out
+    # iterative deepening until the time runs out
     def find_best_move(self, start):
         me = self.me
         self.deadline = start + TIME_BUDGET
         self.nodes = 0
         moves = self.get_moves(me)
+
+        # check for an immediate win
+        for m in moves:
+            self.do_move(me, m)
+            w = self.winner_after(me, m)
+            self.undo_move(me, m)
+            if w == me:
+                self.stats = {"depth": 0, "nodes": 0, "value": WIN_SCORE, "fallback": False,
+                              "elapsed": time.perf_counter() - start}
+                return m
 
         best_move = moves[0]
         best_val = None
@@ -332,7 +426,7 @@ class StudentAgent(Agent):
                 elif self.root_ply + 1 >= MAX_PLIES:
                     val = 0
                 else:
-                    val = self.alphabeta(depth - 1, alpha, beta, 3 - me, 1)
+                    val = self.alphabeta(depth - 1, alpha, beta, 3 - me, 1, MAX_EXTENSIONS)
             finally:
                 self.undo_move(me, m)
             if val > best_val:
