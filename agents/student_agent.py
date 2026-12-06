@@ -9,6 +9,7 @@ import time
 TIME_BUDGET = 1.4  # leaving some margin here for 2s limit
 NODE_CHECK = 512  # checking time every 512 nodes
 MAX_DEPTH = 30
+TT_MAX_ENTRIES = 300_000  # limiting cache size
 MAX_EXTENSIONS = 2  # maximum extra plies for threats
 WIN_SCORE = 1_000_000
 
@@ -24,6 +25,7 @@ DOUBLE_THREAT_W = 400
 
 ORDER_WIN = 1000
 ORDER_BLOCK = 500
+ORDER_KILLER = 100
 ORDER_COVER = 50
 
 NUM_CELLS = BOARD_SIZE * BOARD_SIZE
@@ -56,6 +58,7 @@ class StudentAgent(Agent):
         self.name = "StudentAgent"
         self.calls = 0
         self.ready = False
+        self.tt = {}
         global BITS
         if BITS is None:
             BITS = build_bits_table()
@@ -280,8 +283,8 @@ class StudentAgent(Agent):
             score -= DOUBLE_THREAT_W
         return score
 
-    # prioritize potential wins, blocks and covers
-    def ordered_moves(self, player):
+    # try the cached best move first, then score the remaining moves
+    def ordered_moves(self, player, ply, tt_move):
         moves = self.get_moves(player)
         my_top, opp_top = self.get_tops(player)
         win_cells = 0
@@ -293,6 +296,7 @@ class StudentAgent(Agent):
             miss = ln & ~opp_top
             if miss.bit_count() == 1:
                 block_cells |= miss | (ln & opp_top)
+        killers = self.killers[ply] if ply < len(self.killers) else ()
         scored = []
         for m in moves:
             dest = m[1]
@@ -302,11 +306,24 @@ class StudentAgent(Agent):
                 score += ORDER_WIN
             if bit & block_cells:
                 score += ORDER_BLOCK
+            if m in killers:
+                score += ORDER_KILLER
             if bit & opp_top:
                 score += ORDER_COVER
             scored.append((score, m))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [m for _, m in scored]
+        moves = [m for _, m in scored]
+        if tt_move in moves:
+            moves.remove(tt_move)
+            moves.insert(0, tt_move)
+        return moves
+
+    # key includes all pieces, reserves and side to move
+    def get_key(self, to_move):
+        b1, b2 = self.bb[1], self.bb[2]
+        r1, r2 = self.res[1], self.res[2]
+        return (b1[0], b1[1], b1[2], b2[0], b2[1], b2[2],
+                r1[0], r1[1], r1[2], r2[0], r2[1], r2[2], to_move)
 
     # minimax with alpha-beta pruning
     def alphabeta(self, depth, alpha, beta, to_move, ply, ext):
@@ -326,6 +343,7 @@ class StudentAgent(Agent):
             if tm_cells and self.can_win_now(to_move, tm_cells):
                 return (WIN_SCORE - ply - 1) if maximizing else -(WIN_SCORE - ply - 1)
             ot_cells = self.threat_cells(other, ot_top)
+            # extend search if the opponent threatens a win
             if ext > 0 and ot_cells:
                 depth, ext = 1, ext - 1
             elif maximizing:
@@ -333,13 +351,29 @@ class StudentAgent(Agent):
             else:
                 return self.evaluate(ot_top, tm_top, ot_cells, tm_cells)
 
+        # include ply and extensions in the cache key
+        key = (self.get_key(to_move), ply, ext)
+        entry = self.tt.get(key)
+        tt_move = None
+        if entry is not None:
+            e_depth, e_val, e_flag, tt_move = entry
+            # reuse cached values when depth and bounds allow
+            if e_depth >= depth:
+                if e_flag == 0:
+                    return e_val
+                if e_flag == 1 and e_val >= beta:
+                    return e_val
+                if e_flag == 2 and e_val <= alpha:
+                    return e_val
+
+        alpha0, beta0 = alpha, beta
         best_move = None
         if maximizing:
             best = -WIN_SCORE * 2
         else:
             best = WIN_SCORE * 2
 
-        for m in self.ordered_moves(to_move):
+        for m in self.ordered_moves(to_move, ply, tt_move):
             self.do_move(to_move, m)
             try:
                 w = self.winner_after(to_move, m)
@@ -363,6 +397,11 @@ class StudentAgent(Agent):
                 if best < beta:
                     beta = best
             if alpha >= beta:
+                # remember moves that caused cutoffs
+                if ply < len(self.killers):
+                    k = self.killers[ply]
+                    if m not in k:
+                        self.killers[ply] = [m] + k[:1]
                 break
 
         if best_move is None:
@@ -371,6 +410,17 @@ class StudentAgent(Agent):
             if not self.get_moves(other) or self.root_ply + ply + 1 >= MAX_PLIES:
                 return 0
             return self.alphabeta(depth - 1, alpha, beta, other, ply + 1, ext)
+
+        # flag: 0 exact, 1 lower bound, 2 upper bound
+        if best <= alpha0:
+            flag = 2
+        elif best >= beta0:
+            flag = 1
+        else:
+            flag = 0
+        if len(self.tt) > TT_MAX_ENTRIES:
+            self.tt.clear()
+        self.tt[key] = (depth, best, flag, best_move)
         return best
 
     # iterative deepening until the time runs out
@@ -378,6 +428,7 @@ class StudentAgent(Agent):
         me = self.me
         self.deadline = start + TIME_BUDGET
         self.nodes = 0
+        self.killers = [[] for _ in range(MAX_DEPTH + 2)]
         moves = self.get_moves(me)
 
         # check for an immediate win
@@ -386,8 +437,7 @@ class StudentAgent(Agent):
             w = self.winner_after(me, m)
             self.undo_move(me, m)
             if w == me:
-                self.stats = {"depth": 0, "nodes": 0, "value": WIN_SCORE, "fallback": False,
-                              "elapsed": time.perf_counter() - start}
+                self.stats = {"depth": 0, "nodes": 0, "value": WIN_SCORE}
                 return m
 
         best_move = moves[0]
@@ -399,7 +449,6 @@ class StudentAgent(Agent):
             except TimeUp:
                 break
             best_move, best_val, depth_done = mv, val, depth
-
             # search previous best move first at next depth
             moves.remove(mv)
             moves.insert(0, mv)
@@ -407,9 +456,7 @@ class StudentAgent(Agent):
                 break
             if time.perf_counter() > self.deadline:
                 break
-        self.stats = {"depth": depth_done, "nodes": self.nodes, "value": best_val,
-                      "fallback": depth_done == 0,
-                      "elapsed": time.perf_counter() - start}
+        self.stats = {"depth": depth_done, "nodes": self.nodes, "value": best_val}
         return best_move
 
     # search root moves at a given depth
@@ -444,9 +491,10 @@ class StudentAgent(Agent):
         if not self.ready:
             self.setup_tables(obstacle)
         self.bb, self.res, self.me = bb, res, player
+        # reset the transposition table each turn
+        self.tt = {}
         best = self.find_best_move(start)
         move = self.to_helper_move(best)
         if check_move_validity(board, reserves, player, move):
             return move
         return get_valid_moves(board, reserves, player)[0]
-
